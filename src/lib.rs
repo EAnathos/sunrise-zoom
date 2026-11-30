@@ -20,6 +20,9 @@ const MODE_SPYGLASS: u32 = 0;
 const MODE_KEY: u32 = 1;
 const MIN_MAGNIFICATION: f64 = 2.0;
 const MAX_MAGNIFICATION: f64 = 20.0;
+/// Vanilla spyglass magnification. In key mode the native spyglass zoom stays in charge, so
+/// wheel adjustments scale that FOV instead of replacing it.
+const VANILLA_SPYGLASS_MAGNIFICATION: f64 = 10.0;
 /// Scrolling can extend magnification beyond the configured maximum, but stay above the
 /// one-degree FOV floor that `compute_fov` enforces for typical player FOVs.
 const MAX_SCROLL_MAGNIFICATION: f64 = 40.0;
@@ -74,12 +77,34 @@ fn transition_duration(host: &dyn ClientHost) -> Duration {
     Duration::from_secs_f64(seconds)
 }
 
-fn zoom_active(mode: u32, using_spyglass: bool, key_down: bool) -> bool {
-    match mode {
-        MODE_SPYGLASS => using_spyglass,
-        MODE_KEY => !using_spyglass && key_down,
-        _ => false,
+struct ActiveZoom {
+    base: f64,
+    /// The vanilla spyglass zoom is already applied; the wheel only scales that result.
+    adjust_only: bool,
+}
+
+fn active_zoom(host: &dyn ClientHost, using_spyglass: bool, key_down: bool) -> Option<ActiveZoom> {
+    let mode = host.setting_choice(MODE).unwrap_or(MODE_SPYGLASS);
+    if using_spyglass {
+        return Some(if mode == MODE_SPYGLASS {
+            ActiveZoom {
+                base: mode_magnification(host, MODE_SPYGLASS),
+                adjust_only: false,
+            }
+        } else {
+            ActiveZoom {
+                base: VANILLA_SPYGLASS_MAGNIFICATION,
+                adjust_only: true,
+            }
+        });
     }
+    if mode == MODE_KEY && key_down {
+        return Some(ActiveZoom {
+            base: mode_magnification(host, MODE_KEY),
+            adjust_only: false,
+        });
+    }
+    None
 }
 
 /// Magnification after wheel adjustment, bounded so the FOV stays above Sunrise's floor.
@@ -109,11 +134,13 @@ fn wheel_steps(event: &MouseScrollingEvent) -> f64 {
     }
 }
 
-fn zoom_factor(mode: u32, using_spyglass: bool, key_down: bool, base: f64, steps: f64) -> f32 {
-    if zoom_active(mode, using_spyglass, key_down) {
-        (1.0 / effective_magnification(base, steps)) as f32
+fn zoom_factor(base: f64, steps: f64, adjust_only: bool) -> f32 {
+    let magnification = effective_magnification(base, steps);
+    if adjust_only {
+        // Vanilla already zoomed by `base`; only apply the wheel's extra magnification.
+        (base / magnification) as f32
     } else {
-        1.0
+        (1.0 / magnification) as f32
     }
 }
 
@@ -183,7 +210,7 @@ impl Hooks for SunriseZoom {
         let using_spyglass = matches!(event.player.using, Some((UseItem::Spyglass, _)));
         let mode = host.setting_choice(MODE).unwrap_or(MODE_SPYGLASS);
         let zoom_key_down = host.is_down("sunrise_zoom", ZOOM_KEY);
-        let base_magnification = mode_magnification(host, mode);
+        let active = active_zoom(host, using_spyglass, zoom_key_down);
         let scroll_allowed = scroll_enabled(host);
 
         if let Ok(mut state) = zoom_state().lock() {
@@ -194,16 +221,12 @@ impl Hooks for SunriseZoom {
                 // first scoped frames by 0.1 before that easing has reached its target.
                 state.spyglass_baseline_fov = state.last_unscoped_fov;
             }
-            if !zoom_active(mode, using_spyglass, zoom_key_down) || !scroll_allowed {
+            if active.is_none() || !scroll_allowed {
                 state.scroll_steps = 0.0;
             }
-            let target_fov_factor = zoom_factor(
-                mode,
-                using_spyglass,
-                zoom_key_down,
-                base_magnification,
-                state.scroll_steps,
-            );
+            let target_fov_factor = active
+                .map(|zoom| zoom_factor(zoom.base, state.scroll_steps, zoom.adjust_only))
+                .unwrap_or(1.0);
             state.replacing_spyglass = replacing_spyglass;
             state.using_spyglass = using_spyglass;
             state
@@ -222,23 +245,15 @@ impl Hooks for SunriseZoom {
         if delta == 0.0 {
             return Flow::Continue;
         }
-        let mode = host.setting_choice(MODE).unwrap_or(MODE_SPYGLASS);
         let key_down = host.is_down("sunrise_zoom", ZOOM_KEY);
         let Ok(mut state) = zoom_state().lock() else {
             return Flow::Continue;
         };
-        if !zoom_active(mode, state.using_spyglass, key_down) {
+        let Some(zoom) = active_zoom(host, state.using_spyglass, key_down) else {
             return Flow::Continue;
-        }
-        let base_magnification = mode_magnification(host, mode);
-        state.scroll_steps = adjusted_steps(base_magnification, state.scroll_steps, delta);
-        let target = zoom_factor(
-            mode,
-            state.using_spyglass,
-            key_down,
-            base_magnification,
-            state.scroll_steps,
-        );
+        };
+        state.scroll_steps = adjusted_steps(zoom.base, state.scroll_steps, delta);
+        let target = zoom_factor(zoom.base, state.scroll_steps, zoom.adjust_only);
         state
             .transition
             .retarget(target, transition_duration(host), Instant::now());
@@ -265,9 +280,15 @@ impl Hooks for SunriseZoom {
             }
             return;
         }
-        // Key mode leaves the native spyglass path entirely to Sunrise. Applying its key
-        // transition while scoped would stack a second zoom on the vanilla scope.
+        // Key mode leaves the native spyglass zoom to Sunrise. Only the wheel adjustment is
+        // layered on top of the FOV it already computed, so the key zoom never stacks here.
         if state.using_spyglass && !state.replacing_spyglass {
+            if mode == MODE_KEY && (factor - 1.0).abs() > f32::EPSILON {
+                let degrees = event.degrees * factor;
+                if degrees.is_finite() {
+                    event.degrees = degrees.clamp(1.0, 179.0);
+                }
+            }
             return;
         }
         if state.replacing_spyglass && state.spyglass_baseline_fov.is_none() {
@@ -375,12 +396,14 @@ mod tests {
     }
 
     #[test]
-    fn zoom_factor_applies_only_to_the_active_mode() {
-        assert_eq!(zoom_factor(MODE_SPYGLASS, true, false, 4.0, 0.0), 0.25);
-        assert_eq!(zoom_factor(MODE_SPYGLASS, false, true, 4.0, 0.0), 1.0);
-        assert_eq!(zoom_factor(MODE_KEY, false, true, 4.0, 0.0), 0.25);
-        // Key mode still leaves the native spyglass zoom to Sunrise.
-        assert_eq!(zoom_factor(MODE_KEY, true, true, 4.0, 0.0), 1.0);
-        assert!(zoom_factor(MODE_KEY, false, true, 4.0, 5.0) < 0.25);
+    fn zoom_factor_replaces_or_adjusts_the_active_zoom() {
+        assert_eq!(zoom_factor(4.0, 0.0, false), 0.25);
+        assert!(zoom_factor(4.0, 1.0, false) < 0.25);
+        // Key mode scales the native spyglass FOV without replacing it.
+        assert_eq!(zoom_factor(VANILLA_SPYGLASS_MAGNIFICATION, 0.0, true), 1.0);
+        let steps = adjusted_steps(VANILLA_SPYGLASS_MAGNIFICATION, 0.0, 1.0);
+        let factor = zoom_factor(VANILLA_SPYGLASS_MAGNIFICATION, steps, true);
+        assert!(factor < 1.0);
+        assert!(factor > 0.5);
     }
 }

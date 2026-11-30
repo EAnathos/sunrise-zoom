@@ -29,7 +29,7 @@ Use a separate Sunrise launcher instance with the mod enabled. Check that:
 3. The key does not stack with vanilla spyglass zoom.
 4. Spyglass and key modes keep separate magnification settings.
 5. In key mode, horizontal and vertical looking both slow in step with the zoom and return smoothly when the key is released.
-6. With **Scroll to adjust zoom** enabled, scrolling changes magnification while zooming, does not move the hotbar, and resets when zoom ends. With it disabled, scrolling behaves normally.
+6. With **Scroll to adjust zoom** enabled, scrolling changes magnification while zooming with the key and while scoping with the spyglass in either mode. It does not move the hotbar and resets when zoom ends. With it disabled, scrolling behaves normally.
 7. Entering and leaving zoom is smooth at short, long, and zero transition durations.
 8. Releasing or pressing the activation during an animation reverses smoothly.
 9. Normal view, hand/item FOV, and HUD FOV remain unaffected outside the intended zoom.
