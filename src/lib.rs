@@ -46,6 +46,8 @@ struct ZoomState {
     spyglass_baseline_fov: Option<f32>,
     /// Whole wheel steps applied to the current zoom. Reset when zoom ends.
     scroll_steps: f64,
+    /// Key-mode spyglass easing must not borrow the key zoom's turn slowdown.
+    spyglass_scroll_active: bool,
 }
 
 static ZOOM_STATE: OnceLock<Mutex<ZoomState>> = OnceLock::new();
@@ -214,6 +216,9 @@ impl Hooks for SunriseZoom {
         let scroll_allowed = scroll_enabled(host);
 
         if let Ok(mut state) = zoom_state().lock() {
+            if mode == MODE_KEY && using_spyglass {
+                state.spyglass_scroll_active = true;
+            }
             let replacing_spyglass = mode == MODE_SPYGLASS && using_spyglass;
             if replacing_spyglass && !state.replacing_spyglass {
                 // Sunrise's camera FOV eases toward the vanilla spyglass modifier over several
@@ -270,6 +275,12 @@ impl Hooks for SunriseZoom {
         };
         let incoming_degrees = event.degrees;
         let factor = state.transition.sample(Instant::now());
+        if !state.using_spyglass
+            && state.spyglass_scroll_active
+            && (factor - 1.0).abs() <= f32::EPSILON
+        {
+            state.spyglass_scroll_active = false;
+        }
         let mode = host.setting_choice(MODE).unwrap_or(MODE_SPYGLASS);
         if mode == MODE_KEY && !state.using_spyglass && state.spyglass_baseline_fov.is_none() {
             if factor < 1.0 {
@@ -336,7 +347,7 @@ impl Hooks for SunriseZoom {
         let Ok(state) = zoom_state().lock() else {
             return None;
         };
-        if state.using_spyglass {
+        if state.using_spyglass || state.spyglass_scroll_active {
             return None;
         }
         let factor = state.transition.sample(Instant::now());
