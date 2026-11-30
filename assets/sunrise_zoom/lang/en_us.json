@@ -8,6 +8,8 @@
   "sunrise_zoom.settings.spyglass_magnification.tooltip": "Magnification used when replacing the spyglass zoom.",
   "sunrise_zoom.settings.key_magnification": "Key zoom magnification",
   "sunrise_zoom.settings.key_magnification.tooltip": "Magnification used while holding the zoom key.",
+  "sunrise_zoom.settings.scroll_zoom": "Scroll to adjust zoom",
+  "sunrise_zoom.settings.scroll_zoom.tooltip": "When zooming, scroll up to zoom in further or down to zoom out. Hotbar scrolling is paused while zooming. The adjustment resets when zoom ends.",
   "sunrise_zoom.settings.transition_seconds": "Transition duration",
   "sunrise_zoom.settings.transition_seconds.tooltip": "Seconds to animate into and out of spyglass zoom. Set to zero for an instant transition."
 }

@@ -29,11 +29,12 @@ Use a separate Sunrise launcher instance with the mod enabled. Check that:
 3. The key does not stack with vanilla spyglass zoom.
 4. Spyglass and key modes keep separate magnification settings.
 5. In key mode, horizontal and vertical looking both slow in step with the zoom and return smoothly when the key is released.
-6. Entering and leaving zoom is smooth at short, long, and zero transition durations.
-7. Releasing or pressing the activation during an animation reverses smoothly.
-8. Normal view, hand/item FOV, and HUD FOV remain unaffected outside the intended zoom.
-9. Switching worlds or disconnecting while zoomed restores the normal view.
-10. Client-only installation works in a multiplayer world, subject to that server's rules.
+6. With **Scroll to adjust zoom** enabled, scrolling changes magnification while zooming with the key and while scoping with the spyglass in either mode. It does not move the hotbar and resets when zoom ends. With it disabled, scrolling behaves normally.
+7. Entering and leaving zoom is smooth at short, long, and zero transition durations.
+8. Releasing or pressing the activation during an animation reverses smoothly.
+9. Normal view, hand/item FOV, and HUD FOV remain unaffected outside the intended zoom.
+10. Switching worlds or disconnecting while zoomed restores the normal view.
+11. Client-only installation works in a multiplayer world, subject to that server's rules.
 
 Record the Sunrise build and the selected settings when reporting a camera or input issue.
 
