@@ -1,7 +1,7 @@
 id = "sunrise_zoom"
 name = "Sunrise Zoom"
 version = "0.1.0"
-description = "Replaces spyglass zoom or adds an optional animated, rebindable client zoom key."
+description = "Replaces spyglass zoom or adds an optional animated, rebindable client zoom key with optional wheel magnification."
 authors = ["EAnathos"]
 license = "PolyForm-Noncommercial-1.0.0"
 side = "client"

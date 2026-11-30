@@ -1,10 +1,10 @@
 //! Sunrise Zoom replaces the vanilla spyglass magnification and animates the FOV transition.
-use mod_api::{
-    self, ClientHost, ComputeFovEvent, ComputeFovModifierEvent, Hooks, RegistrationContext,
-    Registrar, SettingSpec, Zoom,
-};
-use mod_api::client::camera::UseItem;
 use mod_api::KeyRegistration;
+use mod_api::client::camera::UseItem;
+use mod_api::{
+    self, ClientHost, ComputeFovEvent, ComputeFovModifierEvent, Flow, Hooks, MouseScrollingEvent,
+    Registrar, RegistrationContext, SettingSpec, Zoom,
+};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,10 +13,21 @@ mod animation;
 const SPYGLASS_MAGNIFICATION: &str = "spyglass_magnification";
 const KEY_MAGNIFICATION: &str = "key_magnification";
 const TRANSITION_SECONDS: &str = "transition_seconds";
+const SCROLL_ZOOM: &str = "scroll_zoom";
 const MODE: &str = "mode";
 const ZOOM_KEY: &str = "zoom";
 const MODE_SPYGLASS: u32 = 0;
 const MODE_KEY: u32 = 1;
+const MIN_MAGNIFICATION: f64 = 2.0;
+const MAX_MAGNIFICATION: f64 = 20.0;
+/// Scrolling can extend magnification beyond the configured maximum, but stay above the
+/// one-degree FOV floor that `compute_fov` enforces for typical player FOVs.
+const MAX_SCROLL_MAGNIFICATION: f64 = 40.0;
+/// Multiplicative change per whole wheel step. Positive steps zoom in.
+const SCROLL_STEP: f64 = 1.2;
+/// Cap a single wheel event so a fast or imprecise wheel cannot jump straight to the limit.
+const MAX_STEPS_PER_EVENT: f64 = 4.0;
+const MAX_SCROLL_STEPS: f64 = 40.0;
 const DEFAULT_MAGNIFICATION: f64 = 4.0;
 const DEFAULT_TRANSITION_SECONDS: f64 = 0.18;
 /// Sunrise only applies a Zoom when its FOV factor is greater than one. Cancel this tiny
@@ -30,12 +41,80 @@ struct ZoomState {
     replacing_spyglass: bool,
     last_unscoped_fov: Option<f32>,
     spyglass_baseline_fov: Option<f32>,
+    /// Whole wheel steps applied to the current zoom. Reset when zoom ends.
+    scroll_steps: f64,
 }
 
 static ZOOM_STATE: OnceLock<Mutex<ZoomState>> = OnceLock::new();
 
 fn zoom_state() -> &'static Mutex<ZoomState> {
     ZOOM_STATE.get_or_init(|| Mutex::new(ZoomState::default()))
+}
+
+fn scroll_enabled(host: &dyn ClientHost) -> bool {
+    host.setting_bool(SCROLL_ZOOM).unwrap_or(false)
+}
+
+fn mode_magnification(host: &dyn ClientHost, mode: u32) -> f64 {
+    let key = if mode == MODE_KEY {
+        KEY_MAGNIFICATION
+    } else {
+        SPYGLASS_MAGNIFICATION
+    };
+    host.setting_f64(key)
+        .unwrap_or(DEFAULT_MAGNIFICATION)
+        .clamp(MIN_MAGNIFICATION, MAX_MAGNIFICATION)
+}
+
+fn transition_duration(host: &dyn ClientHost) -> Duration {
+    let seconds = host
+        .setting_f64(TRANSITION_SECONDS)
+        .unwrap_or(DEFAULT_TRANSITION_SECONDS)
+        .clamp(0.0, 0.6);
+    Duration::from_secs_f64(seconds)
+}
+
+fn zoom_active(mode: u32, using_spyglass: bool, key_down: bool) -> bool {
+    match mode {
+        MODE_SPYGLASS => using_spyglass,
+        MODE_KEY => !using_spyglass && key_down,
+        _ => false,
+    }
+}
+
+/// Magnification after wheel adjustment, bounded so the FOV stays above Sunrise's floor.
+fn effective_magnification(base: f64, steps: f64) -> f64 {
+    (base * SCROLL_STEP.powf(steps)).clamp(MIN_MAGNIFICATION, MAX_SCROLL_MAGNIFICATION)
+}
+
+/// Apply a wheel delta and fold any clamping back into the stored step count so further
+/// scrolling in the opposite direction responds immediately.
+fn adjusted_steps(base: f64, steps: f64, delta: f64) -> f64 {
+    if !base.is_finite() || base <= 0.0 {
+        return steps;
+    }
+    let next = (steps + delta).clamp(-MAX_SCROLL_STEPS, MAX_SCROLL_STEPS);
+    let magnification = effective_magnification(base, next);
+    (magnification / base).ln() / SCROLL_STEP.ln()
+}
+
+/// Prefer whole wheel steps; some wheels report only the scaled fractional delta.
+fn wheel_steps(event: &MouseScrollingEvent) -> f64 {
+    let whole = event.accumulated[1] as f64;
+    let steps = if whole != 0.0 { whole } else { event.scroll[1] };
+    if steps.is_finite() {
+        steps.clamp(-MAX_STEPS_PER_EVENT, MAX_STEPS_PER_EVENT)
+    } else {
+        0.0
+    }
+}
+
+fn zoom_factor(mode: u32, using_spyglass: bool, key_down: bool, base: f64, steps: f64) -> f32 {
+    if zoom_active(mode, using_spyglass, key_down) {
+        (1.0 / effective_magnification(base, steps)) as f32
+    } else {
+        1.0
+    }
 }
 
 #[derive(Default)]
@@ -82,6 +161,10 @@ impl Hooks for SunriseZoom {
             .tooltip("sunrise_zoom.settings.key_magnification.tooltip"),
         );
         let _ = registrar.register_setting(
+            SettingSpec::toggle(SCROLL_ZOOM, "sunrise_zoom.settings.scroll_zoom", false)
+                .tooltip("sunrise_zoom.settings.scroll_zoom.tooltip"),
+        );
+        let _ = registrar.register_setting(
             SettingSpec::range(
                 TRANSITION_SECONDS,
                 "sunrise_zoom.settings.transition_seconds",
@@ -100,25 +183,8 @@ impl Hooks for SunriseZoom {
         let using_spyglass = matches!(event.player.using, Some((UseItem::Spyglass, _)));
         let mode = host.setting_choice(MODE).unwrap_or(MODE_SPYGLASS);
         let zoom_key_down = host.is_down("sunrise_zoom", ZOOM_KEY);
-        let spyglass_magnification = host
-            .setting_f64(SPYGLASS_MAGNIFICATION)
-            .unwrap_or(DEFAULT_MAGNIFICATION)
-            .clamp(2.0, 20.0) as f32;
-        let key_magnification = host
-            .setting_f64(KEY_MAGNIFICATION)
-            .unwrap_or(DEFAULT_MAGNIFICATION)
-            .clamp(2.0, 20.0) as f32;
-        let seconds = host
-            .setting_f64(TRANSITION_SECONDS)
-            .unwrap_or(DEFAULT_TRANSITION_SECONDS)
-            .clamp(0.0, 0.6);
-        let target_fov_factor = match (mode, using_spyglass, zoom_key_down) {
-            (MODE_SPYGLASS, true, _) => 1.0 / spyglass_magnification,
-            // In key mode, retain vanilla spyglass zoom and avoid stacking both zooms.
-            (MODE_KEY, true, _) => 1.0,
-            (MODE_KEY, false, true) => 1.0 / key_magnification,
-            _ => 1.0,
-        };
+        let base_magnification = mode_magnification(host, mode);
+        let scroll_allowed = scroll_enabled(host);
 
         if let Ok(mut state) = zoom_state().lock() {
             let replacing_spyglass = mode == MODE_SPYGLASS && using_spyglass;
@@ -128,14 +194,56 @@ impl Hooks for SunriseZoom {
                 // first scoped frames by 0.1 before that easing has reached its target.
                 state.spyglass_baseline_fov = state.last_unscoped_fov;
             }
+            if !zoom_active(mode, using_spyglass, zoom_key_down) || !scroll_allowed {
+                state.scroll_steps = 0.0;
+            }
+            let target_fov_factor = zoom_factor(
+                mode,
+                using_spyglass,
+                zoom_key_down,
+                base_magnification,
+                state.scroll_steps,
+            );
             state.replacing_spyglass = replacing_spyglass;
             state.using_spyglass = using_spyglass;
-            state.transition.retarget(
-                target_fov_factor,
-                Duration::from_secs_f64(seconds),
-                Instant::now(),
-            );
+            state
+                .transition
+                .retarget(target_fov_factor, transition_duration(host), Instant::now());
         }
+    }
+
+    /// Adjust magnification with the wheel while a zoom is active. Cancelling gameplay scrolling
+    /// keeps the hotbar from moving at the same time. Disabled unless the setting is enabled.
+    fn mouse_scrolling(&self, host: &mut dyn ClientHost, event: &mut MouseScrollingEvent) -> Flow {
+        if !scroll_enabled(host) {
+            return Flow::Continue;
+        }
+        let delta = wheel_steps(event);
+        if delta == 0.0 {
+            return Flow::Continue;
+        }
+        let mode = host.setting_choice(MODE).unwrap_or(MODE_SPYGLASS);
+        let key_down = host.is_down("sunrise_zoom", ZOOM_KEY);
+        let Ok(mut state) = zoom_state().lock() else {
+            return Flow::Continue;
+        };
+        if !zoom_active(mode, state.using_spyglass, key_down) {
+            return Flow::Continue;
+        }
+        let base_magnification = mode_magnification(host, mode);
+        state.scroll_steps = adjusted_steps(base_magnification, state.scroll_steps, delta);
+        let target = zoom_factor(
+            mode,
+            state.using_spyglass,
+            key_down,
+            base_magnification,
+            state.scroll_steps,
+        );
+        state
+            .transition
+            .retarget(target, transition_duration(host), Instant::now());
+        event.cancelled = true;
+        Flow::Cancel
     }
 
     /// Apply spyglass replacement from the last ordinary rendered FOV. Sunrise eases its own
@@ -222,5 +330,57 @@ impl Hooks for SunriseZoom {
             smooth: false,
             turn: factor,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(accumulated: i32, scroll: f64) -> MouseScrollingEvent {
+        MouseScrollingEvent {
+            scroll: [0.0, scroll],
+            accumulated: [0, accumulated],
+            buttons: [false; 3],
+            cursor: [0.0, 0.0],
+            modifiers: 0,
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn wheel_steps_uses_whole_steps_and_caps_large_events() {
+        assert_eq!(wheel_steps(&event(2, 99.0)), 2.0);
+        assert_eq!(wheel_steps(&event(0, -0.5)), -0.5);
+        assert_eq!(wheel_steps(&event(0, 100.0)), MAX_STEPS_PER_EVENT);
+        assert_eq!(wheel_steps(&event(0, f64::NAN)), 0.0);
+    }
+
+    #[test]
+    fn scrolling_changes_magnification_and_reverses_at_the_limit() {
+        let base = 4.0;
+        let steps = adjusted_steps(base, 0.0, 1.0);
+        assert!((effective_magnification(base, steps) - 4.8).abs() < 1e-9);
+
+        let mut steps = 0.0;
+        for _ in 0..100 {
+            steps = adjusted_steps(base, steps, MAX_STEPS_PER_EVENT);
+        }
+        assert_eq!(
+            effective_magnification(base, steps),
+            MAX_SCROLL_MAGNIFICATION
+        );
+        steps = adjusted_steps(base, steps, -1.0);
+        assert!(effective_magnification(base, steps) < MAX_SCROLL_MAGNIFICATION);
+    }
+
+    #[test]
+    fn zoom_factor_applies_only_to_the_active_mode() {
+        assert_eq!(zoom_factor(MODE_SPYGLASS, true, false, 4.0, 0.0), 0.25);
+        assert_eq!(zoom_factor(MODE_SPYGLASS, false, true, 4.0, 0.0), 1.0);
+        assert_eq!(zoom_factor(MODE_KEY, false, true, 4.0, 0.0), 0.25);
+        // Key mode still leaves the native spyglass zoom to Sunrise.
+        assert_eq!(zoom_factor(MODE_KEY, true, true, 4.0, 0.0), 1.0);
+        assert!(zoom_factor(MODE_KEY, false, true, 4.0, 5.0) < 0.25);
     }
 }

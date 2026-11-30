@@ -7,6 +7,8 @@ Sunrise Zoom adds smooth, adjustable zoom to Sunrise. Choose the way you want to
 
 Set a separate magnification for each mode, along with the transition duration, in **Options → Mods → Sunrise Zoom**. The zoom eases in while active and eases back out when released. In key mode, looking around also slows in step with the zoom and returns smoothly to normal when you release the key.
 
+Enable **Scroll to adjust zoom** to use the mouse wheel while zooming: scroll up to magnify further or down to reduce magnification. Wheel input is consumed while zooming so the hotbar does not move, and the adjustment resets when zoom ends. This option is off by default.
+
 ## Multiplayer
 
 Sunrise Zoom runs on your client. You do not need to install it on a world or server, and server owners do not control its settings. Follow the server's rules about zoom and client modifications.
